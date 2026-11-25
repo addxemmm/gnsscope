@@ -5,6 +5,7 @@
 [English](README.en.md) · **简体中文**
 
 [![Android](https://img.shields.io/badge/Android-7.0%2B-3DDC84?logo=android&logoColor=white)](https://developer.android.com)
+[![Android CI](https://github.com/addxemmm/gnsscope/actions/workflows/android.yml/badge.svg)](https://github.com/addxemmm/gnsscope/actions/workflows/android.yml)
 [![License](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Release](https://img.shields.io/github/v/release/addxemmm/gnsscope)](https://github.com/addxemmm/gnsscope/releases)
 
