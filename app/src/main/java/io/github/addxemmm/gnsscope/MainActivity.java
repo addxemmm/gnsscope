@@ -2,11 +2,14 @@ package io.github.addxemmm.gnsscope;
 
 import android.Manifest;
 import android.app.Activity;
+import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.location.GnssMeasurement;
+import android.location.GnssMeasurementsEvent;
 import android.location.GnssStatus;
 import android.location.Location;
 import android.location.LocationListener;
@@ -19,6 +22,7 @@ import android.os.Looper;
 import android.util.Log;
 import android.util.TypedValue;
 import android.view.Gravity;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.AdapterView;
@@ -44,14 +48,25 @@ import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.Date;
+import java.util.HashSet;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.TimeZone;
 
 public class MainActivity extends Activity {
     private static final int REQ_LOCATION = 42;
+    private static final int REQ_NOTIFICATIONS = 43;
+    public static final String ACTION_START = "io.github.addxemmm.gnsscope.action.START";
+    public static final String ACTION_STOP = "io.github.addxemmm.gnsscope.action.STOP";
+    public static final String ACTION_SNAPSHOT = "io.github.addxemmm.gnsscope.action.SNAPSHOT";
+    public static final String ACTION_EXPORT_NMEA = "io.github.addxemmm.gnsscope.action.EXPORT_NMEA";
+    public static final String EXTRA_TAG = "tag";
+    public static final String EXTRA_AUTO_START = "auto_start";
+    public static final String EXTRA_KEEP_SCREEN_ON = "keep_screen_on";
     private static final String TAG = "GNSSCOPE";
     private static final String TAG_NMEA = "GNSSCOPE_NMEA";
     private static final int BG = 0xFF07111F;
@@ -70,6 +85,9 @@ public class MainActivity extends Activity {
     private SharedPreferences prefs;
     private Spinner timezoneSpinner;
     private int tzOffsetMin = -480;
+    private boolean tzUserSet;
+    private String sessionTag = "";
+    private long lastLocationMs = 0L;
     private final Map<String, Boolean> filters = new LinkedHashMap<>();
     private static final String[] SYSTEMS = {"GPS", "GAL", "BDS", "GLO", "QZS", "SBA", "NAV", "UNK"};
     private long lastNmeaEpochMs = 0L;
@@ -84,12 +102,17 @@ public class MainActivity extends Activity {
     private TextView tileAcc;
     private TextView tileSpeed;
     private TextView tileHeading;
+    private TextView tileFixMode;
+    private TextView tileGgaSats;
     private double nmeaSpeedMps = 0;
     private double nmeaBearingDeg = 0;
     private boolean hasNmeaMotion = false;
     private LinearLayout[] tabPanels;
     private TextView[] tabButtons;
     private int activeTab = 0;
+    private float touchDownX;
+    private float touchDownY;
+    private long touchDownTime;
 
     private TextView statusView;
     private TextView positionView;
@@ -97,11 +120,18 @@ public class MainActivity extends Activity {
     private TextView constellationView;
     private TextView satHeaderView;
     private LinearLayout satList;
+    private TextView signalSummaryView;
+    private TextView signalHeaderView;
+    private LinearLayout signalList;
     private TextView nmeaView;
     private TextView fileView;
     private Button startButton;
 
     private final List<Sat> sats = new ArrayList<>();
+    private final Map<String, Sig> signals = new LinkedHashMap<>();
+    private static final long SIGNAL_STALE_MS = 10_000L;
+    private int measurementCapability = -1;
+    private long lastMeasureLogMs = 0L;
     private int fixSatellites = 0;
     private int fixType = 0;
     private int visibleCount = 0;
@@ -112,6 +142,10 @@ public class MainActivity extends Activity {
     private String lastRmcDate = "";
     private String lastNmeaUtc = "";
     private String lastNmeaType = "";
+    private int lastGgaQuality = -1;
+    private int lastGgaUsedSats = 0;
+    private double lastGgaHdop = 0;
+    private String lastRmcMode = "";
     private final List<String> nmeaLines = new ArrayList<>();
 
     private static final class Sat {
@@ -121,15 +155,27 @@ public class MainActivity extends Activity {
         float el;
         float az;
         float freqMhz;
+        String band;
         boolean used;
         boolean eph;
         boolean alm;
+    }
+
+    private static final class Sig {
+        String system;
+        int svid;
+        String band;
+        float freqMhz;
+        float cn0;
+        long seenMs;
+        boolean measured;
     }
 
     private final LocationListener locationListener = new LocationListener() {
         @Override
         public void onLocationChanged(Location location) {
             lastLocation = location;
+            lastLocationMs = System.currentTimeMillis();
             render();
         }
 
@@ -170,6 +216,42 @@ public class MainActivity extends Activity {
         }
     };
 
+    private final GnssMeasurementsEvent.Callback measurementsCallback =
+            new GnssMeasurementsEvent.Callback() {
+        @Override
+        public void onGnssMeasurementsReceived(GnssMeasurementsEvent event) {
+            long now = System.currentTimeMillis();
+            if (now - lastMeasureLogMs >= 5000L) {
+                lastMeasureLogMs = now;
+                Log.i(TAG, "MEASURE event n=" + event.getMeasurements().size() +
+                        " signals=" + signals.size());
+            }
+            for (GnssMeasurement measurement : event.getMeasurements()) {
+                if (Build.VERSION.SDK_INT < 26 || !measurement.hasCarrierFrequencyHz()) continue;
+                String system = systemName(measurement.getConstellationType());
+                if ("UNK".equals(system)) continue;
+                float mhz = measurement.getCarrierFrequencyHz() / 1_000_000f;
+                String band = bandOf(system, mhz);
+                if ("?".equals(band)) continue;
+                Sig sig = new Sig();
+                sig.system = system;
+                sig.svid = measurement.getSvid();
+                sig.band = band;
+                sig.freqMhz = mhz;
+                sig.cn0 = (float) measurement.getCn0DbHz();
+                sig.seenMs = now;
+                sig.measured = true;
+                signals.put(sigKey(system, sig.svid, band), sig);
+            }
+            pruneSignals(now);
+        }
+
+        @Override
+        public void onStatusChanged(int status) {
+            Log.i(TAG, "MEASURE status=" + status);
+        }
+    };
+
     private final OnNmeaMessageListener nmeaListener = new OnNmeaMessageListener() {
         @Override
         public void onNmeaMessage(String message, long timestamp) {
@@ -185,22 +267,55 @@ public class MainActivity extends Activity {
     };
 
     @Override
+    public boolean dispatchTouchEvent(MotionEvent ev) {
+        if (ev.getActionMasked() == MotionEvent.ACTION_DOWN) {
+            touchDownX = ev.getX();
+            touchDownY = ev.getY();
+            touchDownTime = ev.getEventTime();
+        }
+        boolean handled = super.dispatchTouchEvent(ev);
+        if (ev.getActionMasked() == MotionEvent.ACTION_UP && tabButtons != null) {
+            float dx = ev.getX() - touchDownX;
+            float dy = ev.getY() - touchDownY;
+            long dt = ev.getEventTime() - touchDownTime;
+            float absX = Math.abs(dx);
+            float absY = Math.abs(dy);
+            if (absX > dp(70) && absX > absY * 1.5f && dt < 700L) {
+                int target = activeTab + (dx < 0 ? 1 : -1);
+                target = Math.max(0, Math.min(tabButtons.length - 1, target));
+                if (target != activeTab) {
+                    switchTab(target);
+                    return true;
+                }
+            }
+        }
+        return handled;
+    }
+
+    @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         getWindow().setStatusBarColor(BG);
         getWindow().setNavigationBarColor(BG);
         prefs = getSharedPreferences("gnss_probe", MODE_PRIVATE);
-        tzOffsetMin = prefs.getInt("tz_offset_min", -480);
+        tzUserSet = prefs.getBoolean("tz_user_set", false);
+        tzOffsetMin = tzUserSet
+                ? prefs.getInt("tz_offset_min", defaultTimezoneOffsetMin())
+                : defaultTimezoneOffsetMin();
         for (String s : SYSTEMS) filters.put(s, prefs.getBoolean("filter_" + s, true));
         buildUi();
-        if (!hasPermission()) {
-            requestPermissions(new String[]{
-                    Manifest.permission.ACCESS_FINE_LOCATION,
-                    Manifest.permission.ACCESS_COARSE_LOCATION
-            }, REQ_LOCATION);
-        } else {
-            startGnss();
+        boolean handled = handleIntent(getIntent());
+        if (!handled) {
+            if (hasPermission()) startGnss();
+            else requestLocationPermission();
         }
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        handleIntent(intent);
     }
 
     @Override
@@ -212,7 +327,16 @@ public class MainActivity extends Activity {
     @Override
     protected void onPause() {
         super.onPause();
+        // Capture is owned by the activity + foreground service.  Keeping the
+        // session alive here lets a validation run continue with the screen off
+        // or while the user switches to another app.  onDestroy() still closes
+        // the NDJSON file cleanly.
+    }
+
+    @Override
+    protected void onDestroy() {
         if (running) stopGnss(false);
+        super.onDestroy();
     }
 
     @Override
@@ -224,9 +348,73 @@ public class MainActivity extends Activity {
         }
     }
 
+    /** Handle an adb/automation intent.  Returns true when the intent was an explicit command. */
+    private boolean handleIntent(Intent intent) {
+        if (intent == null) return false;
+        String action = intent.getAction();
+        String tag = intent.getStringExtra(EXTRA_TAG);
+        if (tag != null && !tag.isEmpty()) {
+            sessionTag = tag;
+        }
+        if (intent.getBooleanExtra(EXTRA_KEEP_SCREEN_ON, false)) {
+            getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        }
+        if (ACTION_STOP.equals(action)) {
+            wantRunning = false;
+            if (running) {
+                stopGnss(true);
+            } else {
+                closeSessionLog();
+                stopCaptureService();
+                statusView.setText("已停止采集");
+            }
+            Log.i(TAG, "INTENT STOP tag=" + sessionTag);
+            return true;
+        }
+        if (ACTION_SNAPSHOT.equals(action)) {
+            saveSnapshot();
+            Log.i(TAG, "INTENT SNAPSHOT tag=" + sessionTag);
+            return !intent.getBooleanExtra(EXTRA_AUTO_START, false);
+        }
+        if (ACTION_EXPORT_NMEA.equals(action)) {
+            exportNmea();
+            Log.i(TAG, "INTENT EXPORT_NMEA tag=" + sessionTag);
+            return !intent.getBooleanExtra(EXTRA_AUTO_START, false);
+        }
+        if (ACTION_START.equals(action) || intent.getBooleanExtra(EXTRA_AUTO_START, false)) {
+            wantRunning = true;
+            Log.i(TAG, "INTENT START tag=" + sessionTag);
+            if (!hasPermission()) requestLocationPermission();
+            else startGnss();
+            return true;
+        }
+        return false;
+    }
+
+    private void requestLocationPermission() {
+        if (Build.VERSION.SDK_INT >= 33) {
+            requestPermissions(new String[]{
+                    Manifest.permission.ACCESS_FINE_LOCATION,
+                    Manifest.permission.ACCESS_COARSE_LOCATION,
+                    Manifest.permission.POST_NOTIFICATIONS
+            }, REQ_LOCATION);
+        } else {
+            requestPermissions(new String[]{
+                    Manifest.permission.ACCESS_FINE_LOCATION,
+                    Manifest.permission.ACCESS_COARSE_LOCATION
+            }, REQ_LOCATION);
+        }
+    }
+
     private boolean hasPermission() {
         if (Build.VERSION.SDK_INT < 23) return true;
         return checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED;
+    }
+
+    private static int defaultTimezoneOffsetMin() {
+        int minutes = TimeZone.getDefault().getOffset(System.currentTimeMillis()) / 60_000;
+        int snapped = Math.round(minutes / 30.0f) * 30;
+        return Math.max(-720, Math.min(840, snapped));
     }
 
     private void startGnss() {
@@ -241,15 +429,57 @@ public class MainActivity extends Activity {
                     LocationManager.GPS_PROVIDER, 1000L, 0f, locationListener, Looper.getMainLooper());
             locationManager.registerGnssStatusCallback(gnssCallback, ui);
             locationManager.addNmeaListener(nmeaListener, ui);
+            signals.clear();
+            if (Build.VERSION.SDK_INT >= 29) {
+                try {
+                    measurementCapability = locationManager.getGnssCapabilities().hasMeasurements() ? 1 : 0;
+                } catch (Exception e) {
+                    measurementCapability = -1;
+                }
+            }
+            Log.i(TAG, "GNSS measurements capability=" + measurementCapability);
+            try {
+                locationManager.registerGnssMeasurementsCallback(measurementsCallback, ui);
+            } catch (Exception e) {
+                Log.w(TAG, "GNSS measurements unavailable", e);
+            }
             running = true;
             wantRunning = true;
             startButton.setText("停止采集");
             styleAction(startButton, BAD, TEXT);
             statusView.setText("采集中 · 等待 GNSS fix");
             openSessionLog();
+            startCaptureService();
+            requestNotificationPermissionIfNeeded();
         } catch (SecurityException e) {
             statusView.setText("权限错误: " + e.getMessage());
         }
+    }
+
+    private void startCaptureService() {
+        try {
+            Intent intent = new Intent(this, GnssCaptureService.class);
+            intent.putExtra(EXTRA_TAG, sessionTag);
+            if (Build.VERSION.SDK_INT >= 26) startForegroundService(intent);
+            else startService(intent);
+        } catch (Exception e) {
+            Log.w(TAG, "start capture service failed", e);
+        }
+    }
+
+    private void stopCaptureService() {
+        try {
+            stopService(new Intent(this, GnssCaptureService.class));
+        } catch (Exception e) {
+            Log.w(TAG, "stop capture service failed", e);
+        }
+    }
+
+    private void requestNotificationPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT < 33) return;
+        if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
+                == PackageManager.PERMISSION_GRANTED) return;
+        requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, REQ_NOTIFICATIONS);
     }
 
     private void stopGnss(boolean userAction) {
@@ -258,12 +488,14 @@ public class MainActivity extends Activity {
                 locationManager.removeUpdates(locationListener);
                 locationManager.unregisterGnssStatusCallback(gnssCallback);
                 locationManager.removeNmeaListener(nmeaListener);
+                locationManager.unregisterGnssMeasurementsCallback(measurementsCallback);
             } catch (Exception ignored) {
             }
         }
         running = false;
         if (userAction) wantRunning = false;
         closeSessionLog();
+        stopCaptureService();
         startButton.setText("开始采集");
         styleAction(startButton, ACCENT, BG);
         statusView.setText("已停止采集");
@@ -280,13 +512,13 @@ public class MainActivity extends Activity {
         LinearLayout header = new LinearLayout(this);
         header.setOrientation(LinearLayout.HORIZONTAL);
         header.setGravity(Gravity.CENTER_VERTICAL);
-        header.setPadding(dp(18), dp(16), dp(18), dp(8));
+        header.setPadding(dp(18), dp(10), dp(18), dp(6));
         LinearLayout titles = new LinearLayout(this);
         titles.setOrientation(LinearLayout.VERTICAL);
-        TextView title = text("GNSScope", 23, TEXT, true);
+        TextView title = text("GNSScope", 21, TEXT, true);
         title.setLetterSpacing(0.06f);
         titles.addView(title);
-        TextView subtitle = text("星镜 · 实时卫星 / 定位 / NMEA 分析", 11, MUTED, false);
+        TextView subtitle = text("星镜 · 实时卫星 / 定位 / NMEA 分析", 10, MUTED, false);
         subtitle.setPadding(0, dp(1), 0, 0);
         titles.addView(subtitle);
         header.addView(titles, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
@@ -299,8 +531,8 @@ public class MainActivity extends Activity {
         LinearLayout tabs = new LinearLayout(this);
         tabs.setOrientation(LinearLayout.HORIZONTAL);
         tabs.setPadding(dp(12), dp(2), dp(12), dp(6));
-        tabButtons = new TextView[4];
-        String[] labels = {"概览", "卫星", "日志", "设置"};
+        tabButtons = new TextView[5];
+        String[] labels = {"概览", "卫星", "信号", "日志", "设置"};
         for (int i = 0; i < labels.length; i++) {
             final int index = i;
             TextView tab = text(labels[i], 12, MUTED, true);
@@ -315,11 +547,12 @@ public class MainActivity extends Activity {
         FrameLayout host = new FrameLayout(this);
         root.addView(host, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
-        tabPanels = new LinearLayout[4];
+        tabPanels = new LinearLayout[5];
         tabPanels[0] = buildOverviewPanel();
         tabPanels[1] = buildSatPanel();
-        tabPanels[2] = buildLogPanel();
-        tabPanels[3] = buildSettingsPanel();
+        tabPanels[2] = buildSignalPanel();
+        tabPanels[3] = buildLogPanel();
+        tabPanels[4] = buildSettingsPanel();
         for (int i = 0; i < tabPanels.length; i++) {
             host.addView(tabPanels[i], new FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
@@ -377,18 +610,24 @@ public class MainActivity extends Activity {
 
     private LinearLayout buildOverviewPanel() {
         LinearLayout body = panelBody();
+        body.setPadding(dp(12), dp(4), dp(12), dp(8));
         body.addView(buildSummaryGrid());
-        positionView = text("—", 12, TEXT, false);
+        positionView = text("—", 11, TEXT, false);
         positionView.setTypeface(Typeface.MONOSPACE);
         positionView.setTextIsSelectable(true);
-        body.addView(card("定位结果", positionView));
-        timeView = text("—", 12, TEXT, false);
+        body.addView(card("定位 / 运动", positionView, true));
+        timeView = text("—", 11, TEXT, false);
         timeView.setTypeface(Typeface.MONOSPACE);
         timeView.setTextIsSelectable(true);
-        body.addView(card("时间 / 信号质量", timeView));
-        constellationView = text("—", 12, TEXT, false);
+        body.addView(card("时间 / 信号质量", timeView, true));
+        constellationView = text("—", 11, TEXT, false);
         constellationView.setTypeface(Typeface.MONOSPACE);
-        body.addView(card("星座识别", constellationView));
+        constellationView.setTextIsSelectable(true);
+        body.addView(card("星座 / 信号（参与/可见）", constellationView, true));
+        TextView hint = text("← 左右滑动切换页签 →", 10, MUTED, false);
+        hint.setGravity(Gravity.CENTER);
+        hint.setPadding(0, dp(16), 0, dp(4));
+        body.addView(hint);
         return scrollPanel(body);
     }
 
@@ -404,6 +643,35 @@ public class MainActivity extends Activity {
         satCardBody.addView(satHeaderView);
         satCardBody.addView(satList);
         body.addView(card("卫星列表", satCardBody));
+        return scrollPanel(body);
+    }
+
+    private LinearLayout buildSignalPanel() {
+        LinearLayout body = panelBody();
+        signalSummaryView = text("—", 11, TEXT, false);
+        signalSummaryView.setTypeface(Typeface.MONOSPACE);
+        signalSummaryView.setTextIsSelectable(true);
+        body.addView(card("最终定位信号", signalSummaryView));
+
+        signalHeaderView = text("", 10, MUTED, false);
+        signalHeaderView.setTypeface(Typeface.MONOSPACE);
+        signalList = new LinearLayout(this);
+        signalList.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout listBody = new LinearLayout(this);
+        listBody.setOrientation(LinearLayout.VERTICAL);
+        listBody.addView(signalHeaderView);
+        listBody.addView(signalList);
+        body.addView(card("每颗卫星的协议 / 频点", listBody));
+
+        TextView note = text(
+                "协议 = 卫星信号频段，例如 GPS L1 / L5、Galileo E1 / E5a、BeiDou B1I / B2a。\n\n" +
+                "频段来自 Android GnssStatus 载波频率，并用 GnssMeasurement 与 NMEA GSV 的 Signal ID " +
+                "补充同一颗卫星的多频信号；部分机型或系统版本只上报单频，此时只能看到该卫星的主频点。\n\n" +
+                "FIX = Android 明确标记该卫星参与定位；SAT = 该卫星参与定位，" +
+                "但 Android 没有单独标记这个频点（同星多频无法区分）；- = 未参与定位。",
+                10, MUTED, false);
+        note.setLineSpacing(0f, 1.25f);
+        body.addView(card("说明", note));
         return scrollPanel(body);
     }
 
@@ -460,6 +728,7 @@ public class MainActivity extends Activity {
         info.setText("采集日志会自动写入：\n" +
                 getExternalFilesDir(null) + "/logs/\n\n" +
                 "logcat 过滤：\nGNSSCOPE\nGNSSCOPE_NMEA\n\n" +
+                "手势：左右滑动切换页签。\n" +
                 "时区只影响显示，不改变导航电文时间。");
         info.setTypeface(Typeface.MONOSPACE);
         info.setTextIsSelectable(true);
@@ -487,9 +756,14 @@ public class MainActivity extends Activity {
         timezoneSpinner.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
             @Override
             public void onItemSelected(AdapterView<?> parent, View view, int position, long id) {
-                tzOffsetMin = -720 + position * 30;
-                prefs.edit().putInt("tz_offset_min", tzOffsetMin).apply();
-                render();
+                int value = -720 + position * 30;
+                if (value != tzOffsetMin) {
+                    tzOffsetMin = value;
+                    tzUserSet = true;
+                    prefs.edit().putInt("tz_offset_min", tzOffsetMin)
+                            .putBoolean("tz_user_set", true).apply();
+                    render();
+                }
             }
 
             @Override
@@ -556,9 +830,14 @@ public class MainActivity extends Activity {
         timezoneSpinner.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
             @Override
             public void onItemSelected(AdapterView<?> parent, View view, int position, long id) {
-                tzOffsetMin = -720 + position * 30;
-                prefs.edit().putInt("tz_offset_min", tzOffsetMin).apply();
-                render();
+                int value = -720 + position * 30;
+                if (value != tzOffsetMin) {
+                    tzOffsetMin = value;
+                    tzUserSet = true;
+                    prefs.edit().putInt("tz_offset_min", tzOffsetMin)
+                            .putBoolean("tz_user_set", true).apply();
+                    render();
+                }
             }
 
             @Override
@@ -585,37 +864,39 @@ public class MainActivity extends Activity {
         row1.setOrientation(LinearLayout.HORIZONTAL);
         LinearLayout row2 = new LinearLayout(this);
         row2.setOrientation(LinearLayout.HORIZONTAL);
-        tileFix = addTile(row1, "定位状态", "—", GOOD);
-        tileUsed = addTile(row1, "使用卫星", "0 / 0", ACCENT);
-        tileSpeed = addTile(row2, "速度", "—", TEXT);
-        tileHeading = addTile(row2, "运动方向", "—", TEXT);
-        LinearLayout row3 = new LinearLayout(this);
-        row3.setOrientation(LinearLayout.HORIZONTAL);
-        tileCn0 = addTile(row3, "C/N0 最大", "—", TEXT);
-        tileAcc = addTile(row3, "水平精度", "—", TEXT);
+        tileFix = addTile(row1, "定位", "—", GOOD);
+        tileUsed = addTile(row1, "卫星 用/见", "0/0", ACCENT);
+        tileFixMode = addTile(row1, "解算", "—", TEXT);
+        tileFixMode.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        tileGgaSats = addTile(row1, "GGA", "—", TEXT);
+        tileSpeed = addTile(row2, "速度 km/h", "—", TEXT);
+        tileHeading = addTile(row2, "方向", "—", TEXT);
+        tileCn0 = addTile(row2, "C/N0", "—", TEXT);
+        tileAcc = addTile(row2, "精度 m", "—", TEXT);
         wrap.addView(row1);
         wrap.addView(row2);
-        wrap.addView(row3);
         return wrap;
     }
 
     private TextView addTile(LinearLayout row, String label, String value, int valueColor) {
         LinearLayout tile = new LinearLayout(this);
         tile.setOrientation(LinearLayout.VERTICAL);
-        tile.setPadding(dp(12), dp(9), dp(12), dp(9));
+        tile.setPadding(dp(8), dp(5), dp(8), dp(5));
         GradientDrawable bg = new GradientDrawable();
         bg.setColor(0xFF12233A);
-        bg.setCornerRadius(dp(14));
+        bg.setCornerRadius(dp(12));
         bg.setStroke(1, 0xFF1E3652);
         tile.setBackground(bg);
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(66), 1f);
-        lp.setMargins(dp(2), dp(4), dp(2), dp(4));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(60), 1f);
+        lp.setMargins(dp(2), dp(2), dp(2), dp(2));
         tile.setLayoutParams(lp);
-        TextView labelView = text(label, 10, MUTED, false);
-        labelView.setLetterSpacing(0.08f);
+        TextView labelView = text(label, 9, MUTED, false);
+        labelView.setLetterSpacing(0.06f);
+        labelView.setSingleLine(true);
         tile.addView(labelView);
-        TextView valueView = text(value, 18, valueColor, true);
+        TextView valueView = text(value, 16, valueColor, true);
         valueView.setPadding(0, dp(1), 0, 0);
+        valueView.setSingleLine(true);
         tile.addView(valueView);
         row.addView(tile);
         return valueView;
@@ -680,19 +961,25 @@ public class MainActivity extends Activity {
     }
 
     private LinearLayout card(String title, View content) {
+        return card(title, content, false);
+    }
+
+    private LinearLayout card(String title, View content, boolean compact) {
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
-        card.setPadding(dp(14), dp(12), dp(14), dp(12));
+        int padH = compact ? 11 : 14;
+        int padV = compact ? 9 : 12;
+        card.setPadding(dp(padH), dp(padV), dp(padH), dp(padV));
         GradientDrawable bg = new GradientDrawable();
         bg.setColor(CARD);
-        bg.setCornerRadius(dp(16));
+        bg.setCornerRadius(dp(compact ? 13 : 16));
         bg.setStroke(1, 0xFF1B2B42);
         card.setBackground(bg);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        lp.topMargin = dp(10);
+        lp.topMargin = dp(compact ? 6 : 10);
         card.setLayoutParams(lp);
-        TextView heading = text(title, 11, MUTED, true);
+        TextView heading = text(title, compact ? 10 : 11, MUTED, true);
         heading.setLetterSpacing(0.1f);
         card.addView(heading);
         card.addView(content);
@@ -715,9 +1002,10 @@ public class MainActivity extends Activity {
 
     private void updateSatellites(GnssStatus status) {
         List<Sat> parsed = new ArrayList<>();
-        int visible = status.getSatelliteCount();
-        int used = 0;
-        for (int i = 0; i < visible; i++) {
+        int count = status.getSatelliteCount();
+        Set<String> visibleKeys = new HashSet<>();
+        Set<String> usedKeys = new HashSet<>();
+        for (int i = 0; i < count; i++) {
             Sat sat = new Sat();
             int type = status.getConstellationType(i);
             sat.system = systemName(type);
@@ -726,13 +1014,18 @@ public class MainActivity extends Activity {
             sat.el = status.getElevationDegrees(i);
             sat.az = status.getAzimuthDegrees(i);
             sat.used = status.usedInFix(i);
-            sat.eph = status.hasEphemerisData(i);
-            sat.alm = status.hasAlmanacData(i);
-            if (Build.VERSION.SDK_INT >= 26 && status.hasCarrierFrequencyHz(i)) {
-                sat.freqMhz = status.getCarrierFrequencyHz(i) / 1_000_000f;
+            if (Build.VERSION.SDK_INT >= 26) {
+                sat.eph = status.hasEphemerisData(i);
+                sat.alm = status.hasAlmanacData(i);
+                if (status.hasCarrierFrequencyHz(i)) {
+                    sat.freqMhz = status.getCarrierFrequencyHz(i) / 1_000_000f;
+                }
             }
-            if (sat.used && isVisibleSystem(sat.system)) used++;
+            sat.band = bandOf(sat.system, sat.freqMhz);
             if (!isVisibleSystem(sat.system)) continue;
+            String key = satKey(sat.system, sat.svid);
+            visibleKeys.add(key);
+            if (sat.used) usedKeys.add(key);
             parsed.add(sat);
         }
         parsed.sort(Comparator
@@ -741,10 +1034,312 @@ public class MainActivity extends Activity {
                 .thenComparingInt(s -> s.svid));
         sats.clear();
         sats.addAll(parsed);
-        visibleCount = parsed.size();
-        fixSatellites = used;
-        fixType = used >= 4 ? 3 : (used >= 3 ? 2 : 0);
+        visibleCount = visibleKeys.size();
+        fixSatellites = usedKeys.size();
+        fixType = fixSatellites >= 4 ? 3 : (fixSatellites >= 3 ? 2 : 0);
         lastStatusMs = System.currentTimeMillis();
+    }
+
+    private static String satKey(String system, int svid) {
+        return system + "|" + svid;
+    }
+
+    private static String sigKey(String system, int svid, String band) {
+        return system + "|" + svid + "|" + band;
+    }
+
+    private void pruneSignals(long now) {
+        Iterator<Map.Entry<String, Sig>> it = signals.entrySet().iterator();
+        while (it.hasNext()) {
+            Sig sig = it.next().getValue();
+            if (now - sig.seenMs > SIGNAL_STALE_MS) it.remove();
+        }
+    }
+
+    private static boolean near(float mhz, float target) {
+        return Math.abs(mhz - target) <= 2.0f;
+    }
+
+    private static String bandOf(String system, float mhz) {
+        if (mhz <= 0) return "?";
+        switch (system) {
+            case "GPS":
+            case "QZS":
+                if (near(mhz, 1575.42f)) return "L1";
+                if (near(mhz, 1227.60f)) return "L2";
+                if (near(mhz, 1176.45f)) return "L5";
+                if ("QZS".equals(system) && near(mhz, 1278.75f)) return "L6";
+                return "?";
+            case "GAL":
+                if (near(mhz, 1575.42f)) return "E1";
+                if (near(mhz, 1176.45f)) return "E5a";
+                if (near(mhz, 1207.14f)) return "E5b";
+                if (near(mhz, 1278.75f)) return "E6";
+                return "?";
+            case "BDS":
+                if (near(mhz, 1561.098f)) return "B1I";
+                if (near(mhz, 1575.42f)) return "B1C";
+                if (near(mhz, 1176.45f)) return "B2a";
+                if (near(mhz, 1207.14f)) return "B2b";
+                if (near(mhz, 1268.52f)) return "B3I";
+                return "?";
+            case "GLO":
+                if (mhz >= 1597.5f && mhz <= 1606.0f) return "G1";
+                if (mhz >= 1242.0f && mhz <= 1249.5f) return "G2";
+                if (near(mhz, 1202.025f)) return "G3";
+                return "?";
+            case "NAV":
+                if (near(mhz, 1176.45f)) return "L5";
+                if (near(mhz, 2492.028f)) return "S";
+                return "?";
+            case "SBA":
+                if (near(mhz, 1575.42f)) return "L1";
+                if (near(mhz, 1176.45f)) return "L5";
+                return "?";
+            default:
+                return "?";
+        }
+    }
+
+    private static String signalLabel(String system, String band) {
+        if (band == null || "?".equals(band)) return "—";
+        return system + " " + band;
+    }
+
+    private static String systemFromTalker(String type) {
+        if (type == null || type.length() < 3) return null;
+        String talker = type.substring(1, 3).toUpperCase(Locale.US);
+        switch (talker) {
+            case "GP": return "GPS";
+            case "GL": return "GLO";
+            case "GA": return "GAL";
+            case "GB":
+            case "BD": return "BDS";
+            case "GQ":
+            case "QZ": return "QZS";
+            case "GI": return "NAV";
+            default: return null;
+        }
+    }
+
+    private Sat statusSat(String system, int svid) {
+        for (Sat s : sats) {
+            if (s.system.equals(system) && s.svid == svid) return s;
+        }
+        return null;
+    }
+
+    private static int parseIntField(String value, int fallback) {
+        if (value == null) return fallback;
+        String text = value.trim();
+        if (text.isEmpty()) return fallback;
+        try {
+            return Integer.parseInt(text);
+        } catch (NumberFormatException e) {
+            return fallback;
+        }
+    }
+
+    private void parseGsv(String type, String[] f) {
+        String system = systemFromTalker(type);
+        if (system == null) return;
+        int extra = f.length - 4;
+        if (extra < 4) return;
+
+        boolean perSatellite;
+        int singleSigId = -1;
+        int step;
+        int groups;
+        if (extra % 4 == 1) {
+            perSatellite = false;
+            singleSigId = parseIntField(f[f.length - 1], -1);
+            step = 4;
+            groups = (extra - 1) / 4;
+        } else if (extra % 5 == 0) {
+            perSatellite = true;
+            step = 5;
+            groups = extra / 5;
+        } else {
+            return;
+        }
+        if (!perSatellite && singleSigId < 0) return;
+
+        long now = System.currentTimeMillis();
+        for (int group = 0; group < groups; group++) {
+            int base = 4 + group * step;
+            if (base + 3 >= f.length) break;
+            int svid = parseIntField(f[base], -1);
+            if (svid < 0) continue;
+            Sat status = statusSat(system, svid);
+            if (status == null) continue;
+            int cn0 = parseIntField(f[base + 3], -1);
+            if (cn0 <= 0) continue;
+            int sigId = perSatellite ? parseIntField(f[base + 4], -1) : singleSigId;
+            if (sigId < 0) continue;
+            String band = bandFromSignalId(system, sigId);
+            if (band == null) continue;
+            if (band.equals(status.band)) continue;
+
+            String key = sigKey(system, svid, band);
+            Sig prev = signals.get(key);
+            if (prev != null && prev.measured && now - prev.seenMs <= SIGNAL_STALE_MS) {
+                continue;
+            }
+            Sig sig = new Sig();
+            sig.system = system;
+            sig.svid = svid;
+            sig.band = band;
+            sig.freqMhz = bandFrequency(system, band);
+            sig.cn0 = cn0;
+            sig.seenMs = now;
+            signals.put(key, sig);
+        }
+    }
+
+    private static String bandFromSignalId(String system, int id) {
+        if (id <= 0) return null;
+        switch (system) {
+            case "GPS":
+                if (id <= 3) return "L1";
+                if (id <= 6) return "L2";
+                if (id <= 8) return "L5";
+                return null;
+            case "GLO":
+                if (id <= 2) return "G1";
+                if (id <= 4) return "G2";
+                return null;
+            case "GAL":
+                if (id == 1) return "E5a";
+                if (id == 2) return "E5b";
+                if (id == 4 || id == 5) return "E6";
+                if (id == 6 || id == 7) return "E1";
+                return null;
+            case "BDS":
+                if (id == 1 || id == 2) return "B1I";
+                if (id == 3 || id == 4) return "B1C";
+                if (id == 5) return "B2a";
+                if (id == 6) return "B2b";
+                if (id == 8 || id == 9 || id == 10) return "B3I";
+                if (id == 11 || id == 12) return "B2b";
+                return null;
+            case "QZS":
+                if (id <= 4) return "L1";
+                if (id <= 6) return "L2";
+                if (id <= 8) return "L5";
+                if (id <= 10) return "L6";
+                return null;
+            case "NAV":
+                if (id == 1 || id == 3) return "L5";
+                if (id == 2 || id == 4) return "S";
+                if (id == 5) return "L1";
+                return null;
+            default:
+                return null;
+        }
+    }
+
+    private static float bandFrequency(String system, String band) {
+        if (band == null) return 0f;
+        switch (band) {
+            case "L1":
+            case "E1":
+            case "B1C":
+                return 1575.42f;
+            case "B1I":
+                return 1561.098f;
+            case "L2":
+                return 1227.60f;
+            case "L5":
+            case "E5a":
+            case "B2a":
+                return 1176.45f;
+            case "E5b":
+            case "B2b":
+                return 1207.14f;
+            case "E6":
+            case "L6":
+                return 1278.75f;
+            case "B3I":
+                return 1268.52f;
+            case "S":
+                return 2492.028f;
+            default:
+                return 0f;
+        }
+    }
+
+    private static String fixQualityName(int quality) {
+        switch (quality) {
+            case 0: return "未定位";
+            case 1: return "单点定位";
+            case 2: return "差分定位";
+            case 3: return "PPS";
+            case 4: return "RTK 固定";
+            case 5: return "RTK 浮动";
+            case 6: return "航位推算";
+            case 7: return "手动输入";
+            case 8: return "模拟定位";
+            default: return "—";
+        }
+    }
+
+    private static String rmcModeName(String mode) {
+        if (mode == null || mode.isEmpty()) return "";
+        switch (mode) {
+            case "A": return "自主";
+            case "D": return "差分";
+            case "E": return "估算";
+            case "F": return "RTK 浮动";
+            case "M": return "手动";
+            case "N": return "无效";
+            case "R": return "RTK 固定";
+            case "S": return "模拟";
+            default: return mode;
+        }
+    }
+
+    private List<Sig> signalsFor(String system, int svid) {
+        List<Sig> out = new ArrayList<>();
+        for (Sig sig : signals.values()) {
+            if (sig.system.equals(system) && sig.svid == svid) out.add(sig);
+        }
+        out.sort(Comparator
+                .comparing((Sig s) -> s.band)
+                .thenComparing((Sig s) -> -s.freqMhz));
+        return out;
+    }
+
+    private String trackedBands(Sat sat) {
+        Set<String> bands = new HashSet<>();
+        for (Sig sig : signalsFor(sat.system, sat.svid)) bands.add(sig.band);
+        if (bands.isEmpty()) {
+            if (sat.band != null && !"?".equals(sat.band)) bands.add(sat.band);
+        } else if (sat.band != null && !"?".equals(sat.band)) {
+            bands.add(sat.band);
+        }
+        if (bands.isEmpty()) return "—";
+        List<String> ordered = new ArrayList<>(bands);
+        ordered.sort(Comparator.comparingDouble(b -> bandOrder(b)));
+        StringBuilder sb = new StringBuilder();
+        for (String b : ordered) {
+            if (sb.length() > 0) sb.append('+');
+            sb.append(b);
+        }
+        return sb.toString();
+    }
+
+    private float bandOrder(String band) {
+        if (band == null) return 999;
+        switch (band) {
+            case "L1": case "E1": case "B1I": case "B1C": case "G1": return 1;
+            case "L2": case "G2": return 2;
+            case "L5": case "E5a": case "B2a": return 3;
+            case "E5b": case "B2b": return 4;
+            case "E6": case "L6": case "B3I": return 5;
+            case "G3": return 6;
+            case "S": return 7;
+            default: return 50;
+        }
     }
 
     private String systemName(int type) {
@@ -767,10 +1362,28 @@ public class MainActivity extends Activity {
         String[] f = body.split(",", -1);
         if (f.length < 3) return;
         String type = f[0];
+        if (type.endsWith("GSV")) {
+            parseGsv(type, f);
+        }
         if (type.endsWith("GGA") && f.length >= 10) {
             if (!f[1].isEmpty()) lastGgaTime = f[1];
             if (!f[9].isEmpty()) {
                 lastNmeaType = type;
+            }
+            if (f.length > 6 && !f[6].isEmpty()) {
+                try {
+                    lastGgaQuality = Integer.parseInt(f[6].trim());
+                } catch (NumberFormatException ignored) {}
+            }
+            if (f.length > 7 && !f[7].isEmpty()) {
+                try {
+                    lastGgaUsedSats = Integer.parseInt(f[7].trim());
+                } catch (NumberFormatException ignored) {}
+            }
+            if (f.length > 8 && !f[8].isEmpty()) {
+                try {
+                    lastGgaHdop = Double.parseDouble(f[8].trim());
+                } catch (NumberFormatException ignored) {}
             }
             if (!lastGgaTime.isEmpty()) {
                 lastNmeaUtc = nmeaUtc(lastRmcDate, lastGgaTime);
@@ -780,6 +1393,7 @@ public class MainActivity extends Activity {
             if (!f[1].isEmpty()) lastGgaTime = f[1];
             if (!f[9].isEmpty()) lastRmcDate = f[9];
             if (!f[2].isEmpty()) lastNmeaType = type;
+            if (f.length > 12 && !f[12].isEmpty()) lastRmcMode = f[12].trim();
             if (f.length > 7 && !f[7].isEmpty()) {
                 try {
                     nmeaSpeedMps = Double.parseDouble(f[7]) * 0.514444;
@@ -836,7 +1450,7 @@ public class MainActivity extends Activity {
     private void render() {
         if (positionView == null) return;
         int used = fixSatellites;
-        int visible = Math.max(visibleCount, sats.size());
+        int visible = visibleCount;
         String state;
         int color;
         if (used >= 4) {
@@ -846,7 +1460,7 @@ public class MainActivity extends Activity {
             state = "2D FIX";
             color = WARN;
         } else if (visible > 0) {
-            state = "可见卫星，未参与定位";
+            state = "未定位";
             color = WARN;
         } else {
             state = "无卫星";
@@ -862,27 +1476,34 @@ public class MainActivity extends Activity {
         if (lastLocation != null) {
             pos += String.format(Locale.US, "纬度    %.7f\n经度    %.7f\n高度    %.1f m\n",
                     lastLocation.getLatitude(), lastLocation.getLongitude(), lastLocation.getAltitude());
-            if (lastLocation.hasAccuracy()) {
-                pos += String.format(Locale.US, "水平精度 %.1f m\n", lastLocation.getAccuracy());
-            }
-            if (Build.VERSION.SDK_INT >= 26 && lastLocation.hasVerticalAccuracy()) {
-                pos += String.format(Locale.US, "垂直精度 %.1f m\n", lastLocation.getVerticalAccuracyMeters());
+            if (lastLocation.hasAccuracy()
+                    || (Build.VERSION.SDK_INT >= 26 && lastLocation.hasVerticalAccuracy())) {
+                pos += "精度    ";
+                if (lastLocation.hasAccuracy()) {
+                    pos += String.format(Locale.US, "H %.1f m", lastLocation.getAccuracy());
+                }
+                if (Build.VERSION.SDK_INT >= 26 && lastLocation.hasVerticalAccuracy()) {
+                    pos += String.format(Locale.US, "  V %.1f m", lastLocation.getVerticalAccuracyMeters());
+                }
+                pos += "\n";
             }
             if (lastLocation.hasSpeed()) {
-                pos += String.format(Locale.US, "速度    %.2f m/s (%.1f km/h)\n",
+                pos += String.format(Locale.US, "速度    %.2f m/s (%.1f km/h)",
                         lastLocation.getSpeed(), lastLocation.getSpeed() * 3.6);
+                if (Build.VERSION.SDK_INT >= 26 && lastLocation.hasSpeedAccuracy()) {
+                    pos += String.format(Locale.US, " ±%.2f",
+                            lastLocation.getSpeedAccuracyMetersPerSecond());
+                }
+                pos += "\n";
             }
             if (lastLocation.hasBearing()) {
-                pos += String.format(Locale.US, "航向    %.0f°  %s\n",
+                pos += String.format(Locale.US, "航向    %.0f° %s",
                         lastLocation.getBearing(), cardinal(lastLocation.getBearing()));
-            }
-            if (Build.VERSION.SDK_INT >= 26 && lastLocation.hasSpeedAccuracy()) {
-                pos += String.format(Locale.US, "速度精度 %.2f m/s\n",
-                        lastLocation.getSpeedAccuracyMetersPerSecond());
-            }
-            if (Build.VERSION.SDK_INT >= 26 && lastLocation.hasBearingAccuracy()) {
-                pos += String.format(Locale.US, "航向精度 %.1f°\n",
-                        lastLocation.getBearingAccuracyDegrees());
+                if (Build.VERSION.SDK_INT >= 26 && lastLocation.hasBearingAccuracy()) {
+                    pos += String.format(Locale.US, " ±%.1f°",
+                            lastLocation.getBearingAccuracyDegrees());
+                }
+                pos += "\n";
             }
             pos += "Provider " + lastLocation.getProvider();
         } else {
@@ -892,23 +1513,22 @@ public class MainActivity extends Activity {
 
         String time = "";
         String tz = offsetLabel(tzOffsetMin);
-        time += "接收机本地 (" + tz + ")  " +
+        time += "接收机本地(" + tz + ") " +
                 (lastNmeaEpochMs > 0 ? formatOffset(lastNmeaEpochMs, tzOffsetMin) : "—") + "\n";
-        time += "接收机 UTC (NMEA)  " + (lastNmeaUtc.isEmpty() ? "—" : lastNmeaUtc) + "\n";
+        time += "接收机UTC(NMEA) " + (lastNmeaUtc.isEmpty() ? "—" : lastNmeaUtc) + "\n";
         if (lastLocation != null) {
-            time += "接收机本地 (Location) " + formatOffset(lastLocation.getTime(), tzOffsetMin) + "\n";
-            time += "接收机 UTC (Location) " + formatUtc(lastLocation.getTime()) + "\n";
+            time += "接收机本地(Loc) " + formatOffset(lastLocation.getTime(), tzOffsetMin) + "\n";
+            time += "接收机UTC(Loc) " + formatUtc(lastLocation.getTime()) + "\n";
         }
-        time += "本机本地 (" + tz + ") " + formatOffset(System.currentTimeMillis(), tzOffsetMin) + "\n";
-        time += "本机 UTC " + formatUtc(System.currentTimeMillis()) + "\n";
-        time += "可见/参与 " + visible + " / " + used + "\n";
+        time += "本机本地(" + tz + ") " + formatOffset(System.currentTimeMillis(), tzOffsetMin) + "\n";
+        time += "本机UTC " + formatUtc(System.currentTimeMillis()) + "\n";
         if (!sats.isEmpty()) {
             float maxCn0 = 0, sum = 0;
             for (Sat s : sats) {
                 maxCn0 = Math.max(maxCn0, s.cn0);
                 sum += s.cn0;
             }
-            time += String.format(Locale.US, "C/N0 最大 %.1f  平均 %.1f dB-Hz\n",
+            time += String.format(Locale.US, "C/N0 最大 %.1f 平均 %.1f dB-Hz\n",
                     maxCn0, sum / sats.size());
         }
         time += "NMEA " + (lastNmeaType.isEmpty() ? "—" : lastNmeaType);
@@ -920,11 +1540,11 @@ public class MainActivity extends Activity {
             tileFix.setText(used >= 4 ? "3D" : used >= 3 ? "2D" : "NO");
             tileFix.setTextColor(used >= 4 ? GOOD : used >= 3 ? WARN : BAD);
         }
-        if (tileUsed != null) tileUsed.setText(used + " / " + visible);
+        if (tileUsed != null) tileUsed.setText(used + "/" + visible);
         if (tileCn0 != null) tileCn0.setText(tileMaxCn0 > 0 ? String.format(Locale.US, "%.1f", tileMaxCn0) : "—");
         if (tileAcc != null) {
             tileAcc.setText(lastLocation != null && lastLocation.hasAccuracy()
-                    ? String.format(Locale.US, "%.1f m", lastLocation.getAccuracy()) : "—");
+                    ? String.format(Locale.US, "%.1f", lastLocation.getAccuracy()) : "—");
         }
         float speedMps = Float.NaN;
         float bearingDeg = Float.NaN;
@@ -934,37 +1554,115 @@ public class MainActivity extends Activity {
         if (Float.isNaN(bearingDeg) && hasNmeaMotion) bearingDeg = (float) nmeaBearingDeg;
         if (tileSpeed != null) {
             tileSpeed.setText(Float.isNaN(speedMps) ? "—" :
-                    String.format(Locale.US, "%.1f km/h", speedMps * 3.6f));
+                    String.format(Locale.US, "%.1f", speedMps * 3.6f));
         }
         if (tileHeading != null) {
             tileHeading.setText(Float.isNaN(bearingDeg) ? "—" :
                     String.format(Locale.US, "%.0f° %s", bearingDeg, cardinal(bearingDeg)));
         }
+        if (tileFixMode != null) {
+            if (lastGgaQuality >= 0) {
+                String mode;
+                switch (lastGgaQuality) {
+                    case 0: mode = "NO"; break;
+                    case 1: mode = "SPS"; break;
+                    case 2: mode = "DGPS"; break;
+                    case 3: mode = "PPS"; break;
+                    case 4: mode = "RTK-FIX"; break;
+                    case 5: mode = "RTK-FLT"; break;
+                    case 6: mode = "DR"; break;
+                    case 7: mode = "MAN"; break;
+                    case 8: mode = "SIM"; break;
+                    default: mode = "Q" + lastGgaQuality; break;
+                }
+                tileFixMode.setText(mode);
+                tileFixMode.setTextColor(lastGgaQuality == 4 ? GOOD : lastGgaQuality == 5 ? WARN : TEXT);
+            } else if (!lastRmcMode.isEmpty()) {
+                tileFixMode.setText(rmcModeName(lastRmcMode));
+                tileFixMode.setTextColor(TEXT);
+            } else {
+                tileFixMode.setText("—");
+                tileFixMode.setTextColor(MUTED);
+            }
+        }
+        if (tileGgaSats != null) {
+            tileGgaSats.setText(lastGgaUsedSats > 0 ? Integer.toString(lastGgaUsedSats) : "—");
+        }
 
         Map<String, int[]> counts = new LinkedHashMap<>();
+        Map<String, Map<String, Integer>> bandCounts = new LinkedHashMap<>();
+        Set<String> seenVisible = new HashSet<>();
+        Set<String> seenUsed = new HashSet<>();
         for (Sat s : sats) {
-            int[] c = counts.get(s.system);
-            if (c == null) {
-                c = new int[]{0, 0};
-                counts.put(s.system, c);
+            String key = satKey(s.system, s.svid);
+            if (seenVisible.add(key)) {
+                int[] c = counts.get(s.system);
+                if (c == null) {
+                    c = new int[]{0, 0};
+                    counts.put(s.system, c);
+                }
+                c[0]++;
             }
-            c[0]++;
-            if (s.used) c[1]++;
+            if (s.used && seenUsed.add(key)) {
+                int[] c = counts.get(s.system);
+                if (c == null) {
+                    c = new int[]{0, 0};
+                    counts.put(s.system, c);
+                }
+                c[1]++;
+                String band = primaryBand(s);
+                if (!"?".equals(band)) {
+                    Map<String, Integer> bc = bandCounts.get(s.system);
+                    if (bc == null) {
+                        bc = new LinkedHashMap<>();
+                        bandCounts.put(s.system, bc);
+                    }
+                    bc.merge(band, 1, Integer::sum);
+                }
+            }
         }
         StringBuilder cb = new StringBuilder();
         for (Map.Entry<String, int[]> e : counts.entrySet()) {
-            cb.append(String.format(Locale.US, "%-4s  可见 %2d  参与 %2d\n",
-                    e.getKey(), e.getValue()[0], e.getValue()[1]));
+            cb.append(String.format(Locale.US, "%-4s %2d/%2d",
+                    e.getKey(), e.getValue()[1], e.getValue()[0]));
+            Map<String, Integer> bc = bandCounts.get(e.getKey());
+            if (bc != null && !bc.isEmpty()) {
+                cb.append("  ");
+                boolean first = true;
+                for (Map.Entry<String, Integer> be : bc.entrySet()) {
+                    if (!first) cb.append(' ');
+                    cb.append(be.getKey()).append('×').append(be.getValue());
+                    first = false;
+                }
+            }
+            cb.append('\n');
+        }
+        String usedBands = usedBandSummary();
+        if (!usedBands.isEmpty()) {
+            cb.append("上报频点 ").append(usedBands).append('\n');
+        }
+        if (lastGgaQuality >= 0 || lastGgaUsedSats > 0 || !lastRmcMode.isEmpty()) {
+            cb.append("解算 ");
+            if (lastGgaQuality >= 0) cb.append(fixQualityName(lastGgaQuality));
+            else cb.append("—");
+            if (lastGgaUsedSats > 0) cb.append(" · GGA ").append(lastGgaUsedSats);
+            if (lastGgaHdop > 0) cb.append(String.format(Locale.US, " · HDOP %.1f", lastGgaHdop));
+            if (!lastRmcMode.isEmpty() && lastGgaQuality < 0) {
+                cb.append(" · ").append(rmcModeName(lastRmcMode));
+            }
         }
         constellationView.setText(cb.length() == 0 ? "还没有卫星状态" : cb.toString().trim());
 
-        satHeaderView.setText("系统  PRN   C/N0   仰角  方位  频点       状态");
+        satHeaderView.setText("系统  PRN   C/N0  仰角 方位  协议        状态");
         satList.removeAllViews();
+        Set<String> drawn = new HashSet<>();
         for (Sat s : sats) {
+            if (!drawn.add(satKey(s.system, s.svid))) continue;
             String flags = (s.used ? "FIX " : "    ") + (s.eph ? "E" : "-") + (s.alm ? "A" : "-");
-            String freq = s.freqMhz > 0 ? String.format(Locale.US, "%7.2f", s.freqMhz) : "      -";
-            String line = String.format(Locale.US, "%-4s %3d  %5.1f  %4.0f  %4.0f  %s MHz  %s",
-                    s.system, s.svid, s.cn0, s.el, s.az, freq, flags);
+            String bands = trackedBands(s);
+            if (bands.length() > 10) bands = bands.substring(0, 10);
+            String line = String.format(Locale.US, "%-4s %3d  %5.1f  %4.0f %4.0f  %-10s  %s",
+                    s.system, s.svid, s.cn0, s.el, s.az, bands, flags);
             TextView row = text(line, 11, s.used ? GOOD : MUTED, false);
             row.setTypeface(Typeface.MONOSPACE);
             row.setPadding(0, dp(2), 0, dp(2));
@@ -983,7 +1681,247 @@ public class MainActivity extends Activity {
                 nmeaView.setText(nb.toString());
             }
         }
+        renderSignals();
         logState();
+    }
+
+    private String primaryBand(Sat sat) {
+        if (sat.band != null && !"?".equals(sat.band)) return sat.band;
+        Sig best = null;
+        for (Sig sig : signalsFor(sat.system, sat.svid)) {
+            if (best == null || sig.cn0 > best.cn0) best = sig;
+        }
+        return best == null ? "?" : best.band;
+    }
+
+    private Map<String, Integer> usedBandCounts() {
+        Map<String, Integer> counts = new LinkedHashMap<>();
+        Set<String> seen = new HashSet<>();
+        for (Sat s : sats) {
+            if (!s.used) continue;
+            String band = primaryBand(s);
+            if ("?".equals(band)) continue;
+            if (!seen.add(satKey(s.system, s.svid) + "|" + band)) continue;
+            counts.merge(signalLabel(s.system, band), 1, Integer::sum);
+        }
+        return counts;
+    }
+
+    private String usedBandSummary() {
+        StringBuilder sb = new StringBuilder();
+        for (Map.Entry<String, Integer> e : usedBandCounts().entrySet()) {
+            if (sb.length() > 0) sb.append(" · ");
+            sb.append(e.getKey()).append(" ×").append(e.getValue());
+        }
+        return sb.toString();
+    }
+
+    private static final class SignalRow {
+        String system;
+        int svid;
+        String band;
+        float freqMhz;
+        float cn0;
+        float el;
+        float az;
+        boolean used;
+        boolean statusExact;
+        boolean hasGeometry;
+    }
+
+    private List<SignalRow> buildSignalRows() {
+        List<SignalRow> rows = new ArrayList<>();
+        Set<String> seen = new HashSet<>();
+        Map<String, Sat> statusByKey = new LinkedHashMap<>();
+        Map<String, Sat> statusByBand = new LinkedHashMap<>();
+        for (Sat s : sats) {
+            String key = satKey(s.system, s.svid);
+            Sat prev = statusByKey.get(key);
+            if (prev == null || (!prev.used && s.used)) statusByKey.put(key, s);
+            if (s.band != null && !"?".equals(s.band)) {
+                String bandKey = key + "|" + s.band;
+                Sat prevBand = statusByBand.get(bandKey);
+                if (prevBand == null || (!prevBand.used && s.used)) {
+                    statusByBand.put(bandKey, s);
+                }
+            }
+        }
+        for (Sat s : sats) {
+            List<Sig> sigs = signalsFor(s.system, s.svid);
+            if (sigs.isEmpty()) {
+                String key = satKey(s.system, s.svid) + "|" + primaryBand(s);
+                if (!seen.add(key)) continue;
+                SignalRow row = new SignalRow();
+                row.system = s.system;
+                row.svid = s.svid;
+                row.band = primaryBand(s);
+                row.freqMhz = s.freqMhz;
+                row.cn0 = s.cn0;
+                row.el = s.el;
+                row.az = s.az;
+                row.used = s.used;
+                row.statusExact = true;
+                row.hasGeometry = true;
+                rows.add(row);
+            } else {
+                String statusBand = s.band;
+                if (statusBand != null && !"?".equals(statusBand)) {
+                    String key = satKey(s.system, s.svid) + "|" + statusBand;
+                    if (seen.add(key)) {
+                        SignalRow row = new SignalRow();
+                        row.system = s.system;
+                        row.svid = s.svid;
+                        row.band = statusBand;
+                        row.freqMhz = s.freqMhz;
+                        row.cn0 = s.cn0;
+                        row.el = s.el;
+                        row.az = s.az;
+                        row.used = s.used;
+                        row.statusExact = true;
+                        row.hasGeometry = true;
+                        rows.add(row);
+                    }
+                }
+                for (Sig sig : sigs) {
+                    String satKey = satKey(sig.system, sig.svid);
+                    String key = satKey + "|" + sig.band;
+                    if (!seen.add(key)) continue;
+                    Sat exact = statusByBand.get(key);
+                    Sat status = exact != null ? exact : statusByKey.get(satKey);
+                    SignalRow row = new SignalRow();
+                    row.system = sig.system;
+                    row.svid = sig.svid;
+                    row.band = sig.band;
+                    row.freqMhz = sig.freqMhz;
+                    row.cn0 = sig.cn0;
+                    if (status != null) {
+                        row.el = status.el;
+                        row.az = status.az;
+                        row.used = status.used;
+                        row.statusExact = exact != null;
+                        row.hasGeometry = true;
+                    }
+                    rows.add(row);
+                }
+            }
+        }
+        for (Sig sig : signals.values()) {
+            if (!isVisibleSystem(sig.system)) continue;
+            String key = satKey(sig.system, sig.svid) + "|" + sig.band;
+            if (!seen.add(key)) continue;
+            SignalRow row = new SignalRow();
+            row.system = sig.system;
+            row.svid = sig.svid;
+            row.band = sig.band;
+            row.freqMhz = sig.freqMhz;
+            row.cn0 = sig.cn0;
+            rows.add(row);
+        }
+        rows.sort(Comparator
+                .comparing((SignalRow r) -> !r.used)
+                .thenComparing(r -> r.system)
+                .thenComparingInt(r -> r.svid)
+                .thenComparingDouble(r -> bandOrder(r.band)));
+        return rows;
+    }
+
+    private void renderSignals() {
+        if (signalSummaryView == null) return;
+        pruneSignals(System.currentTimeMillis());
+        List<SignalRow> rows = buildSignalRows();
+        Map<String, Integer> usedBands = usedBandCounts();
+        StringBuilder summary = new StringBuilder();
+        summary.append(String.format(Locale.US, "可见卫星  %d  ·  参与定位  %d  ·  信号 %d\n",
+                visibleCount, fixSatellites, rows.size()));
+        if (lastGgaQuality >= 0) {
+            summary.append("NMEA 解算  ").append(fixQualityName(lastGgaQuality));
+            if (!lastRmcMode.isEmpty()) summary.append(" / ").append(rmcModeName(lastRmcMode));
+            if (lastGgaUsedSats > 0) summary.append("  ·  GGA 卫星 ").append(lastGgaUsedSats);
+            if (lastGgaHdop > 0) {
+                summary.append(String.format(Locale.US, "  ·  HDOP %.1f", lastGgaHdop));
+            }
+            summary.append('\n');
+        } else {
+            summary.append("NMEA 解算  —  （等待 GGA / RMC）\n");
+        }
+        summary.append("上报频点  ");
+        if (usedBands.isEmpty()) {
+            summary.append(fixSatellites > 0 ? "频点未知" : "—");
+        } else {
+            boolean first = true;
+            for (Map.Entry<String, Integer> e : usedBands.entrySet()) {
+                if (!first) summary.append(" · ");
+                summary.append(e.getKey()).append(" ×").append(e.getValue());
+                first = false;
+            }
+        }
+        summary.append('\n');
+
+        List<String> multi = new ArrayList<>();
+        Set<String> seen = new HashSet<>();
+        for (Sat s : sats) {
+            if (!seen.add(satKey(s.system, s.svid))) continue;
+            String bands = trackedBands(s);
+            if (bands.indexOf('+') >= 0) {
+                multi.add(String.format(Locale.US, "%s %d %s", s.system, s.svid, bands));
+            }
+        }
+        summary.append("多频卫星  ");
+        if (multi.isEmpty()) {
+            summary.append("—");
+        } else {
+            for (int i = 0; i < multi.size(); i++) {
+                if (i > 0) summary.append(i % 3 == 0 ? "\n          " : " · ");
+                summary.append(multi.get(i));
+            }
+        }
+        summary.append('\n');
+        summary.append("多频来源  ");
+        int measuredCount = 0;
+        int gsvCount = 0;
+        for (Sig sig : signals.values()) {
+            if (!isVisibleSystem(sig.system)) continue;
+            if (sig.measured) measuredCount++;
+            else gsvCount++;
+        }
+        if (measuredCount > 0 || gsvCount > 0) {
+            if (measuredCount > 0) {
+                summary.append("GnssMeasurement ×").append(measuredCount);
+            }
+            if (gsvCount > 0) {
+                if (measuredCount > 0) summary.append("  ·  ");
+                summary.append("NMEA GSV ×").append(gsvCount);
+            }
+        } else if (measurementCapability == 0) {
+            summary.append("GnssMeasurement 不可用（该机型/系统未开放原始测量）");
+        } else if (measurementCapability == 1) {
+            summary.append("GnssMeasurement 暂无数据 · GSV 未提供额外频点");
+        } else {
+            summary.append("GnssMeasurement 不可用");
+        }
+        signalSummaryView.setText(summary.toString());
+
+        signalHeaderView.setText("系统 PRN 协议   频率MHz  C/N0 仰 方  状态");
+        signalList.removeAllViews();
+        if (rows.isEmpty()) {
+            TextView empty = text("还没有卫星信号。请在「卫星」页确认已勾选系统，并等待 GNSS 引擎出星。",
+                    11, MUTED, false);
+            signalList.addView(empty);
+            return;
+        }
+        for (SignalRow r : rows) {
+            String band = "?".equals(r.band) ? "—" : r.band;
+            String freq = r.freqMhz > 0 ? String.format(Locale.US, "%8.2f", r.freqMhz) : "       -";
+            String el = r.hasGeometry ? String.format(Locale.US, "%3.0f", r.el) : "  -";
+            String az = r.hasGeometry ? String.format(Locale.US, "%3.0f", r.az) : "  -";
+            String fix = !r.used ? "-" : (r.statusExact ? "FIX" : "SAT");
+            String line = String.format(Locale.US, "%-4s %3d %-4s %s  %4.1f %s %s  %s",
+                    r.system, r.svid, band, freq, r.cn0, el, az, fix);
+            TextView row = text(line, 10, r.used ? GOOD : MUTED, false);
+            row.setTypeface(Typeface.MONOSPACE);
+            row.setPadding(0, dp(2), 0, dp(2));
+            signalList.addView(row);
+        }
     }
 
     private void logState() {
@@ -1009,6 +1947,7 @@ public class MainActivity extends Activity {
                 lastSatLogMs = now;
                 for (Sat s : sats) {
                     Log.i(TAG, "SAT " + s.system + " prn=" + s.svid +
+                            " band=" + s.band + " bands=" + trackedBands(s) +
                             " cn0=" + s.cn0 + " el=" + s.el + " az=" + s.az +
                             " freq=" + s.freqMhz + " used=" + s.used +
                             " eph=" + s.eph + " alm=" + s.alm);
@@ -1025,10 +1964,33 @@ public class MainActivity extends Activity {
         o.put("fix", fixSatellites >= 4 ? 3 : (fixSatellites >= 3 ? 2 : 0));
         o.put("visible", visibleCount);
         o.put("used", fixSatellites);
+        o.put("solution", fixSatellites >= 4 ? "3d" : (fixSatellites >= 3 ? "2d" : "none"));
+        long nowMs = System.currentTimeMillis();
+        boolean locationFix = lastLocation != null
+                && (lastLocationMs == 0L || nowMs - lastLocationMs <= 15_000L);
+        o.put("location_fix", locationFix);
+        o.put("gga_fix", lastGgaQuality > 0);
+        o.put("tag", sessionTag);
+        if (lastLocationMs > 0L) o.put("last_location_age_ms", nowMs - lastLocationMs);
         o.put("timezone_offset_min", tzOffsetMin);
         o.put("nmea_utc", lastNmeaUtc);
         if (lastNmeaEpochMs > 0) o.put("nmea_local", formatOffset(lastNmeaEpochMs, tzOffsetMin));
         o.put("nmea_type", lastNmeaType);
+        if (lastGgaQuality >= 0) {
+            o.put("fix_quality", lastGgaQuality);
+            o.put("fix_mode", fixQualityName(lastGgaQuality));
+            o.put("gga_sats", lastGgaUsedSats);
+            o.put("hdop", lastGgaHdop);
+        }
+        if (!lastRmcMode.isEmpty()) {
+            o.put("rmc_mode", lastRmcMode);
+            o.put("rmc_mode_name", rmcModeName(lastRmcMode));
+        }
+        JSONObject usedBandsJson = new JSONObject();
+        for (Map.Entry<String, Integer> e : usedBandCounts().entrySet()) {
+            usedBandsJson.put(e.getKey(), e.getValue());
+        }
+        o.put("used_bands", usedBandsJson);
         if (lastLocation != null) {
             JSONObject loc = new JSONObject();
             loc.put("lat", lastLocation.getLatitude());
@@ -1058,9 +2020,19 @@ public class MainActivity extends Activity {
         }
         float maxCn0 = 0f, sum = 0f;
         JSONObject systems = new JSONObject();
+        Set<String> seenVisible = new HashSet<>();
+        Set<String> seenUsed = new HashSet<>();
         for (Sat s : sats) {
             maxCn0 = Math.max(maxCn0, s.cn0);
             sum += s.cn0;
+            String key = satKey(s.system, s.svid);
+            if (!seenVisible.add(key)) {
+                if (s.used && seenUsed.add(key)) {
+                    JSONObject sys = systems.optJSONObject(s.system);
+                    if (sys != null) sys.put("used", sys.optInt("used") + 1);
+                }
+                continue;
+            }
             JSONObject sys = systems.optJSONObject(s.system);
             if (sys == null) {
                 sys = new JSONObject();
@@ -1069,7 +2041,10 @@ public class MainActivity extends Activity {
                 systems.put(s.system, sys);
             }
             sys.put("visible", sys.optInt("visible") + 1);
-            if (s.used) sys.put("used", sys.optInt("used") + 1);
+            if (s.used) {
+                seenUsed.add(key);
+                sys.put("used", sys.optInt("used") + 1);
+            }
         }
         if (!sats.isEmpty()) {
             o.put("cn0_max", maxCn0);
@@ -1082,6 +2057,8 @@ public class MainActivity extends Activity {
                 JSONObject sat = new JSONObject();
                 sat.put("sys", s.system);
                 sat.put("prn", s.svid);
+                sat.put("band", s.band);
+                sat.put("bands", trackedBands(s));
                 sat.put("cn0", s.cn0);
                 sat.put("el", s.el);
                 sat.put("az", s.az);
@@ -1089,6 +2066,15 @@ public class MainActivity extends Activity {
                 sat.put("used", s.used);
                 sat.put("eph", s.eph);
                 sat.put("alm", s.alm);
+                JSONArray sigs = new JSONArray();
+                for (Sig sig : signalsFor(s.system, s.svid)) {
+                    JSONObject sigJson = new JSONObject();
+                    sigJson.put("band", sig.band);
+                    sigJson.put("freq_mhz", sig.freqMhz);
+                    sigJson.put("cn0", sig.cn0);
+                    sigs.put(sigJson);
+                }
+                if (sigs.length() > 0) sat.put("signals", sigs);
                 arr.put(sat);
             }
             o.put("satellites", arr);
@@ -1121,6 +2107,8 @@ public class MainActivity extends Activity {
             header.put("device", Build.MANUFACTURER + " " + Build.MODEL);
             header.put("android", Build.VERSION.RELEASE);
             header.put("timezone_offset_min", tzOffsetMin);
+            header.put("tag", sessionTag);
+            header.put("package", getPackageName());
             JSONArray enabled = new JSONArray();
             for (Map.Entry<String, Boolean> e : filters.entrySet()) {
                 if (e.getValue()) enabled.put(e.getKey());
@@ -1128,9 +2116,10 @@ public class MainActivity extends Activity {
             header.put("systems", enabled);
             writeSession(header);
             Log.i(TAG, "SESSION_START file=" + sessionFile.getAbsolutePath() +
-                    " tz=" + tzOffsetMin + " systems=" + enabled);
+                    " tag=" + sessionTag + " tz=" + tzOffsetMin + " systems=" + enabled);
             if (fileView != null) {
                 fileView.setText("实时日志：\n" + sessionFile.getAbsolutePath() +
+                        (sessionTag.isEmpty() ? "" : "\nsession tag: " + sessionTag) +
                         "\nlogcat: adb logcat -s GNSSCOPE GNSSCOPE_NMEA");
             }
         } catch (Exception e) {
@@ -1197,12 +2186,28 @@ public class MainActivity extends Activity {
             JSONObject root = new JSONObject();
             root.put("captured_at_utc", formatUtc(System.currentTimeMillis()));
             root.put("timezone_offset_min", tzOffsetMin);
+            root.put("tag", sessionTag);
             root.put("nmea_utc", lastNmeaUtc);
             if (lastNmeaEpochMs > 0) {
                 root.put("nmea_local", formatOffset(lastNmeaEpochMs, tzOffsetMin));
             }
             root.put("visible", visibleCount);
             root.put("used", fixSatellites);
+            if (lastGgaQuality >= 0) {
+                root.put("fix_quality", lastGgaQuality);
+                root.put("fix_mode", fixQualityName(lastGgaQuality));
+                root.put("gga_sats", lastGgaUsedSats);
+                root.put("hdop", lastGgaHdop);
+            }
+            if (!lastRmcMode.isEmpty()) {
+                root.put("rmc_mode", lastRmcMode);
+                root.put("rmc_mode_name", rmcModeName(lastRmcMode));
+            }
+            JSONObject usedBandsJson = new JSONObject();
+            for (Map.Entry<String, Integer> e : usedBandCounts().entrySet()) {
+                usedBandsJson.put(e.getKey(), e.getValue());
+            }
+            root.put("used_bands", usedBandsJson);
             JSONArray filtersJson = new JSONArray();
             for (Map.Entry<String, Boolean> e : filters.entrySet()) {
                 if (e.getValue()) filtersJson.put(e.getKey());
@@ -1226,6 +2231,8 @@ public class MainActivity extends Activity {
                 JSONObject o = new JSONObject();
                 o.put("system", s.system);
                 o.put("svid", s.svid);
+                o.put("band", s.band);
+                o.put("bands", trackedBands(s));
                 o.put("cn0_dbhz", s.cn0);
                 o.put("elevation_deg", s.el);
                 o.put("azimuth_deg", s.az);
@@ -1233,6 +2240,15 @@ public class MainActivity extends Activity {
                 o.put("used_in_fix", s.used);
                 o.put("ephemeris", s.eph);
                 o.put("almanac", s.alm);
+                JSONArray sigs = new JSONArray();
+                for (Sig sig : signalsFor(s.system, s.svid)) {
+                    JSONObject sigJson = new JSONObject();
+                    sigJson.put("band", sig.band);
+                    sigJson.put("carrier_mhz", sig.freqMhz);
+                    sigJson.put("cn0_dbhz", sig.cn0);
+                    sigs.put(sigJson);
+                }
+                if (sigs.length() > 0) o.put("signals", sigs);
                 arr.put(o);
             }
             root.put("satellites", arr);

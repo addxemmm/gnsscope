@@ -29,7 +29,25 @@ I GNSSCOPE: STATE {"utc":"2026-11-24 09:19:23 UTC","fix":0,"visible":0,"used":0,
 
 ```text
 lat, lon, alt_m, hacc_m, vacc_m, speed_mps, speed_kmh,
-bearing_deg, bearing_cardinal, cn0_max, cn0_avg, systems
+bearing_deg, bearing_cardinal, cn0_max, cn0_avg, systems,
+fix_quality, fix_mode, gga_sats, hdop, rmc_mode, used_bands
+```
+
+1.2.0 起另有：
+
+- `tag`：本次会话的关联标签（由 ADB `START` Intent 传入）
+- `solution`：`3d` / `2d` / `none`，按参与定位卫星数判断
+- `location_fix`：Android `Location` 是否仍在更新（15 s 内）
+- `gga_fix`：NMEA GGA quality > 0
+- `last_location_age_ms`：最近一次 Location 回调距今毫秒数
+
+> `fix` 字段保留旧语义（参与卫星数 ≥4 为 3、≥3 为 2），做自动判定时优先看
+> `location_fix` / `gga_fix`，避免把“卫星够多但还没有解算”误判为定位成功。
+
+`used_bands` 按参与定位卫星的上报频点统计，例如：
+
+```json
+{"GPS L1":5,"GPS L5":2,"BDS B1I":4}
 ```
 
 ### SAT
@@ -37,13 +55,15 @@ bearing_deg, bearing_cardinal, cn0_max, cn0_avg, systems
 每两秒输出每颗卫星：
 
 ```text
-I GNSSCOPE: SAT GPS prn=4 cn0=44.0 el=52 az=130 freq=1575.42 used=true eph=true alm=true
+I GNSSCOPE: SAT GPS prn=4 band=L1 bands=L1+L5 cn0=44.0 el=52 az=130 freq=1575.42 used=true eph=true alm=true
 ```
 
 字段：
 
 - `sys`：GPS / GAL / BDS / GLO / QZS / SBA / NAV / UNK
 - `prn`：PRN 或 SVID
+- `band`：GnssStatus 上报的主频段，例如 L1 / L5 / E1 / B1I
+- `bands`：GnssMeasurement / NMEA GSV Signal ID 观测到的该卫星全部频段，例如 `L1+L5`
 - `cn0`：dB-Hz
 - `el` / `az`：度
 - `freq`：MHz
@@ -74,8 +94,8 @@ adb pull /sdcard/Android/data/io.github.addxemmm.gnsscope/files/logs ./gnss_logs
 每行一个 JSON：
 
 ```json
-{"type":"session_start","utc":"...","device":"Xiaomi Mi 10","android":"13","timezone_offset_min":-480,"systems":["GPS"]}
-{"type":"state","utc":"...","fix":3,"visible":9,"used":7,"speed_kmh":43.1,"bearing_deg":90.0,"bearing_cardinal":"E","satellites":[...]}
+{"type":"session_start","utc":"...","device":"Xiaomi Mi 10","android":"13","timezone_offset_min":480,"tag":"gps_l1_20261127","systems":["GPS"]}
+{"type":"state","utc":"...","fix":3,"visible":9,"used":7,"fix_mode":"RTK 固定","gga_sats":18,"used_bands":{"GPS L1":5,"GPS L5":2},"speed_kmh":43.1,"bearing_deg":90.0,"bearing_cardinal":"E","satellites":[{"sys":"GPS","prn":4,"band":"L1","bands":"L1+L5","signals":[{"band":"L1","freq_mhz":1575.42,"cn0":44.0}]}]}
 {"type":"nmea","utc":"...","line":"$GPGGA,..."}
 {"type":"session_end","utc":"..."}
 ```

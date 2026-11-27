@@ -19,14 +19,22 @@ It is intended for SDR/GNSS signal-source testing, conducted/shielded RF setups,
 
 - Auto-detects GPS, Galileo, BeiDou, GLONASS, QZSS, SBAS and NavIC
 - Constellation filter: show only the system under test
+- Satellite signal band/protocol labels (GPS L1/L2/L5, Galileo E1/E5a/E5b/E6, BeiDou B1I/B1C/B2a/B2b/B3I, GLONASS G1/G2/G3, QZSS L1/L2/L5/L6, NavIC L5/S, SBAS L1/L5)
+- Per-satellite tracked bands, with multi-frequency data from `GnssMeasurement` and NMEA GSV signal IDs
+- Final-fix signal view: used-band statistics, multi-band satellite list and per-signal details
+- NMEA fix quality: SPS/DGPS/RTK fixed/float, GGA satellite count and HDOP
+- Compact single-screen overview: position, satellites, fix mode, time, constellations/bands
+- Swipe left/right to switch between Overview / Satellites / Signals / Logs / Settings
 - Live position: latitude, longitude, altitude, horizontal/vertical accuracy
 - Motion: speed (km/h and m/s), bearing, 8-point cardinal direction, speed/bearing accuracy
 - Time: receiver NMEA UTC, receiver local time, device UTC and device local time
-- Per-satellite: PRN/SVID, C/N0, elevation, azimuth, carrier frequency, used-in-fix, ephemeris/almanac flags
+- Per-satellite: PRN/SVID, C/N0, elevation, azimuth, band/protocol, used-in-fix, ephemeris/almanac flags
 - Live raw NMEA view
 - Configurable display timezone, default **UTC-8**
 - Save JSON snapshots and export NMEA
 - Automatic NDJSON session logs
+- Foreground capture service: keeps recording with the screen off or another app in front
+- ADB control: start/stop a session, snapshot, export NMEA, with a `tag` for correlating a transmitter run
 - Structured `logcat` output for scripted dynamic analysis
 
 ## Screens
@@ -44,13 +52,13 @@ It is intended for SDR/GNSS signal-source testing, conducted/shielded RF setups,
 Download the APK from [Releases](https://github.com/addxemmm/gnsscope/releases):
 
 ```text
-GNSScope-1.0.0.apk
+GNSScope-1.2.0.apk
 ```
 
 Or install with ADB:
 
 ```powershell
-adb install -r GNSScope-1.0.0.apk
+adb install -r GNSScope-1.2.0.apk
 adb shell pm grant io.github.addxemmm.gnsscope android.permission.ACCESS_FINE_LOCATION
 adb shell pm grant io.github.addxemmm.gnsscope android.permission.ACCESS_COARSE_LOCATION
 ```
@@ -71,6 +79,25 @@ Location permission can also be granted from the app on first launch.
 3. For cold-start tests, clear aiding data; if the GNSS engine stops producing satellites, reboot the phone.
 4. On the **Satellites** tab, select only the constellation currently being transmitted.
 5. Check that **used** is at least 4, then inspect 3D fix, time, speed and heading.
+
+## ADB / automation control
+
+GNSScope accepts explicit intents so a script can chain "transmitter start → phone capture → stop → pull logs":
+
+```powershell
+adb shell am start -W -n io.github.addxemmm.gnsscope/.MainActivity `
+  -a io.github.addxemmm.gnsscope.action.START --es tag gps_l1_20261127
+
+adb shell input keyevent 26   # screen off: capture continues in the foreground service
+
+adb shell am start -W -n io.github.addxemmm.gnsscope/.MainActivity `
+  -a io.github.addxemmm.gnsscope.action.STOP
+```
+
+`SNAPSHOT` and `EXPORT_NMEA` actions are also available. The `tag` is written to
+`session_start` and every `state`, so phone logs can be matched to a transmitter
+run and its `truth.csv`. Add `--ez keep_screen_on true` to keep the display on.
+The end-to-end validator lives in `gnss-b210/python/phone_validate.py`.
 
 ## Logging and dynamic analysis
 
