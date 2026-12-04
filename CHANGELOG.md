@@ -2,6 +2,22 @@
 
 All notable changes to GNSScope are documented here.
 
+## [1.3.0] - 2026-12-04
+
+### Added
+
+- `CLEAR_AIDING` ADB intent (`io.github.addxemmm.gnsscope.action.CLEAR_AIDING`): calls
+  `LocationManager.sendExtraCommand("gps", "delete_aiding_data", null)` without rebooting,
+  logs `CLEAR_AIDING ok=<bool>` and appends a `clear_aiding` NDJSON record while recording
+- Gated raw-observation logging via `GnssMeasurementsEvent.Callback` (`--ez raw_meas true`,
+  default `false`, plus a Settings toggle): compact `measurement` NDJSON lines with per-satellite
+  system/svid/carrier frequency/C/N0/pseudorange rate/ADR state and AGC dB
+  (API 26 `getAutomaticGainControlLevelDb()`, API 33 `getGnssAutomaticGainControls()`)
+
+### Changed
+
+- Raw measurement records are capped at one per second to keep session logs small
+
 ## [1.2.0] - 2026-11-27
 
 ### Added
@@ -47,6 +63,7 @@ All notable changes to GNSScope are documented here.
 - GitHub Actions debug build workflow
 - Bilingual README and documentation (Chinese / English)
 
+[1.3.0]: https://github.com/addxemmm/gnsscope/releases/tag/v1.3.0
 [1.2.0]: https://github.com/addxemmm/gnsscope/releases/tag/v1.2.0
 [1.1.0]: https://github.com/addxemmm/gnsscope/releases/tag/v1.1.0
 [1.0.0]: https://github.com/addxemmm/gnsscope/releases/tag/v1.0.0

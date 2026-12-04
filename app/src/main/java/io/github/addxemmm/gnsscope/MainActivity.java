@@ -8,6 +8,7 @@ import android.content.pm.PackageManager;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.location.GnssAutomaticGainControl;
 import android.location.GnssMeasurement;
 import android.location.GnssMeasurementsEvent;
 import android.location.GnssStatus;
@@ -64,7 +65,10 @@ public class MainActivity extends Activity {
     public static final String ACTION_STOP = "io.github.addxemmm.gnsscope.action.STOP";
     public static final String ACTION_SNAPSHOT = "io.github.addxemmm.gnsscope.action.SNAPSHOT";
     public static final String ACTION_EXPORT_NMEA = "io.github.addxemmm.gnsscope.action.EXPORT_NMEA";
+    public static final String ACTION_CLEAR_AIDING =
+            "io.github.addxemmm.gnsscope.action.CLEAR_AIDING";
     public static final String EXTRA_TAG = "tag";
+    public static final String EXTRA_RAW_MEAS = "raw_meas";
     public static final String EXTRA_AUTO_START = "auto_start";
     public static final String EXTRA_KEEP_SCREEN_ON = "keep_screen_on";
     private static final String TAG = "GNSSCOPE";
@@ -132,6 +136,8 @@ public class MainActivity extends Activity {
     private static final long SIGNAL_STALE_MS = 10_000L;
     private int measurementCapability = -1;
     private long lastMeasureLogMs = 0L;
+    private long lastRawMeasLogMs = 0L;
+    private boolean rawMeas = false;
     private int fixSatellites = 0;
     private int fixType = 0;
     private int visibleCount = 0;
@@ -244,6 +250,7 @@ public class MainActivity extends Activity {
                 signals.put(sigKey(system, sig.svid, band), sig);
             }
             pruneSignals(now);
+            if (rawMeas) logMeasurements(event, now);
         }
 
         @Override
@@ -303,6 +310,7 @@ public class MainActivity extends Activity {
                 ? prefs.getInt("tz_offset_min", defaultTimezoneOffsetMin())
                 : defaultTimezoneOffsetMin();
         for (String s : SYSTEMS) filters.put(s, prefs.getBoolean("filter_" + s, true));
+        rawMeas = prefs.getBoolean("raw_meas", false);
         buildUi();
         boolean handled = handleIntent(getIntent());
         if (!handled) {
@@ -353,11 +361,24 @@ public class MainActivity extends Activity {
         if (intent == null) return false;
         String action = intent.getAction();
         String tag = intent.getStringExtra(EXTRA_TAG);
+        boolean tagChanged = tag != null && !tag.isEmpty() && !tag.equals(sessionTag);
         if (tag != null && !tag.isEmpty()) {
             sessionTag = tag;
         }
         if (intent.getBooleanExtra(EXTRA_KEEP_SCREEN_ON, false)) {
             getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        }
+        if (intent.hasExtra(EXTRA_RAW_MEAS)) {
+            rawMeas = intent.getBooleanExtra(EXTRA_RAW_MEAS, rawMeas);
+            prefs.edit().putBoolean("raw_meas", rawMeas).apply();
+            Log.i(TAG, "INTENT raw_meas=" + rawMeas);
+        }
+        if (ACTION_CLEAR_AIDING.equals(action)) {
+            // An automation command must not itself begin a capture: onResume()
+            // would otherwise auto-start a session with an empty tag.
+            if (!running) wantRunning = false;
+            clearAiding();
+            return true;
         }
         if (ACTION_STOP.equals(action)) {
             wantRunning = false;
@@ -383,12 +404,97 @@ public class MainActivity extends Activity {
         }
         if (ACTION_START.equals(action) || intent.getBooleanExtra(EXTRA_AUTO_START, false)) {
             wantRunning = true;
+            boolean wasRunning = running;
             Log.i(TAG, "INTENT START tag=" + sessionTag);
             if (!hasPermission()) requestLocationPermission();
             else startGnss();
+            if (wasRunning && running && tagChanged) {
+                closeSessionLog();
+                openSessionLog();
+                startCaptureService();
+            }
             return true;
         }
         return false;
+    }
+
+    private void clearAiding() {
+        boolean ok = false;
+        try {
+            if (locationManager == null) {
+                locationManager = (LocationManager) getSystemService(LOCATION_SERVICE);
+            }
+            if (locationManager != null) {
+                ok = locationManager.sendExtraCommand(
+                        LocationManager.GPS_PROVIDER, "delete_aiding_data", null);
+            }
+        } catch (SecurityException e) {
+            Log.w(TAG, "CLEAR_AIDING permission denied", e);
+        } catch (Exception e) {
+            Log.w(TAG, "CLEAR_AIDING failed", e);
+        }
+        Log.i(TAG, "CLEAR_AIDING ok=" + ok);
+        try {
+            JSONObject o = new JSONObject();
+            o.put("type", "clear_aiding");
+            o.put("utc", formatUtc(System.currentTimeMillis()));
+            o.put("ok", ok);
+            o.put("tag", sessionTag);
+            writeSession(o);
+        } catch (Exception e) {
+            Log.w(TAG, "clear aiding log failed", e);
+        }
+        if (statusView != null) {
+            statusView.setText(ok ? "已清除 GNSS 辅助数据" : "清除 GNSS 辅助数据失败");
+        }
+    }
+
+    /** Compact per-epoch GnssMeasurement summary, capped at 1 Hz and only when rawMeas is on. */
+    private void logMeasurements(GnssMeasurementsEvent event, long nowMs) {
+        if (nowMs - lastRawMeasLogMs < 1000L) return;
+        lastRawMeasLogMs = nowMs;
+        try {
+            JSONObject o = new JSONObject();
+            o.put("type", "measurement");
+            o.put("utc", formatUtc(nowMs));
+            if (event.getClock() != null) o.put("clock_ns", event.getClock().getTimeNanos());
+            Double eventAgc = null;
+            if (Build.VERSION.SDK_INT >= 33) {
+                for (GnssAutomaticGainControl agc : event.getGnssAutomaticGainControls()) {
+                    double level = agc.getLevelDb();
+                    if (!Double.isNaN(level)) {
+                        eventAgc = eventAgc == null ? level : Math.max(eventAgc, level);
+                    }
+                }
+            }
+            JSONArray arr = new JSONArray();
+            for (GnssMeasurement m : event.getMeasurements()) {
+                JSONObject sat = new JSONObject();
+                sat.put("sys", systemName(m.getConstellationType()));
+                sat.put("svid", m.getSvid());
+                if (m.hasCarrierFrequencyHz()) sat.put("freq_hz", m.getCarrierFrequencyHz());
+                sat.put("cn0", m.getCn0DbHz());
+                double prRate = m.getPseudorangeRateMetersPerSecond();
+                if (!Double.isNaN(prRate)) sat.put("pr_rate", prRate);
+                sat.put("adr_state", m.getAccumulatedDeltaRangeState());
+                Double satAgc = null;
+                if (Build.VERSION.SDK_INT >= 26 && m.hasAutomaticGainControlLevelDb()) {
+                    double level = m.getAutomaticGainControlLevelDb();
+                    if (!Double.isNaN(level)) satAgc = level;
+                }
+                if (satAgc != null) {
+                    sat.put("agc_db", satAgc);
+                    if (eventAgc == null) eventAgc = satAgc;
+                }
+                arr.put(sat);
+            }
+            if (eventAgc != null) o.put("agc_db", eventAgc);
+            o.put("sats", arr);
+            Log.i(TAG, "MEASURE_RAW n=" + arr.length() + " agc_db=" + eventAgc);
+            writeSession(o);
+        } catch (Exception e) {
+            Log.w(TAG, "raw measurement log failed", e);
+        }
     }
 
     private void requestLocationPermission() {
@@ -724,6 +830,7 @@ public class MainActivity extends Activity {
     private LinearLayout buildSettingsPanel() {
         LinearLayout body = panelBody();
         body.addView(card("显示时区", buildTimezoneBox()));
+        body.addView(card("原始观测 (raw_meas)", buildRawMeasBox()));
         TextView info = text("", 12, TEXT, false);
         info.setText("采集日志会自动写入：\n" +
                 getExternalFilesDir(null) + "/logs/\n\n" +
@@ -734,6 +841,26 @@ public class MainActivity extends Activity {
         info.setTextIsSelectable(true);
         body.addView(card("日志与说明", info));
         return scrollPanel(body);
+    }
+
+    private LinearLayout buildRawMeasBox() {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        CheckBox cb = new CheckBox(this);
+        cb.setText("记录 GnssMeasurement NDJSON（C/N0 / 多普勒 / ADR / AGC）");
+        cb.setTextColor(TEXT);
+        cb.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        cb.setChecked(rawMeas);
+        cb.setOnCheckedChangeListener((buttonView, isChecked) -> {
+            rawMeas = isChecked;
+            prefs.edit().putBoolean("raw_meas", isChecked).apply();
+            Log.i(TAG, "RAW_MEAS toggle=" + isChecked);
+        });
+        box.addView(cb);
+        TextView hint = text("adb: -a ...ACTION.START --ez raw_meas true", 10, MUTED, false);
+        hint.setTypeface(Typeface.MONOSPACE);
+        box.addView(hint);
+        return box;
     }
 
     private LinearLayout buildTimezoneBox() {
